@@ -1,0 +1,320 @@
+---
+title: "Shareable Template GLMER Analyses"
+author: "Carla N. Martinez-Perez"
+date: "2025-09-25"
+output: html_document
+---
+
+Replication of this code without the proper credit is forbidden. 
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Load your dependencies/packages
+```{r setup, include=FALSE}
+library(boot) #for bootstrapping
+library(DHARMa) # Both have model diagnostic tools for LME
+library(emmeans) # Helps interpreting LME models
+library(ggplot2) # Charting
+library(ggpubr) #for publication-ready plots
+library(knitr) #for compiling the code into text or graphics
+library(lmerTest) # Satterthwaite's approximation (p values for LME)
+library(MuMIn) #for model inference (AIC and BIC)
+library(nlme) #for non-linear MEM
+library(tidyverse) # Data management
+library(vcdExtra) #for visualizing categorical data (helpful for glmer)
+library(aods3) #for analysis of overdispersion
+library(stringr) #for manipulating characters
+library(glmmTMB) #for generalized linear mixed-effect modeling
+```
+#######
+Introduction 
+
+Here we just outline the variables that we will be including in our analysis and we define them. 
+
+**ID**            = participant ID
+
+**Group**         = as stated - the experimental groups
+
+**Phase**         = Reinforcement contingency in standard protocol
+
+**Rate**          = response rate 
+
+**Bin**           = nth minute of exposure to overall protocol, numbered in ordinarily (e.g., 1-15 or 1-27)
+
+########
+
+We then import the data. Remember that you must have already added information related to Group, Phase, Bin. Bin.Normal.
+```{r import Target longform, include = TRUE}
+
+Data<-read.csv("~/.csv") #***Adjust
+Data$ID <- as.factor(Data$ID) #--> repeat if other variables need to be considered factors
+
+```
+### Data inspection (Rates, Phases)
+```{r import Target longform, include = TRUE}
+#individual data, colored by group
+Data %>% 
+  ggplot(aes(x = Bin, 
+             y = Rate,
+             color=Group))+
+  geom_line(aes(group = ID),
+            linewidth   = 0.3)+
+  geom_vline(xintercept = 9.5)+geom_vline(xintercept = 18.5)+ #***Adjust
+  theme_bw()
+### This represents ALL of the data by each individual###
+
+#group means + standard error
+Data %>%
+  group_by(Group, Phase, Bin) %>%
+  dplyr::summarize(rawMeans = mean(Rate),
+                   se   = sd(Rate)/sqrt(n())) %>%
+  ggplot(aes(x = Bin.Normal, y = rawMeans, color=Group)) +
+  geom_line() +
+  geom_errorbar(aes(ymin = rawMeans - se, ymax = rawMeans + se))+
+  geom_vline(xintercept = 9.5)+geom_vline(xintercept = 18.5)+  #Adjust
+  theme_bw()
+##This should VERY closely resemble the data we have already graphed
+```
+#Similar to Introduction, you want to describe the methods of your study BEFORE we begin with the analysis. 
+#########
+Methods
+
+Participants = 
+
+Time         = 
+
+Phases       = 
+- VI X Target: 
+- VI X Alt:    
+- EXT:       
+
+### Analytical Strategy-MODEL 1
+
+Within-subject factors: (random intercepts)
+-Bin: nth minute of protocol 
+-Phase: reinforcement contingency in place
+
+Between-subject factor(s): (fixed effects)
+  -Group
+  -Phase
+  -Bin
+  
+Outcome Variable: Rate (s)
+type: count outcome (i.e., number of responses per Bin)
+
+#####
+First we run a null model to check for clustering. 
+
+```{r Null Model}
+
+Data_Empty <- glmmTMB(Rate ~ 1 + (1 | ID), 
+                     family  = poisson,
+                     data = Data)
+
+#Using a Poisson distribution because we are doing responses/min which is a count variable. In this example, our null model contains the dependent variable "Rate" and we have fixed and random effect of the intercept (represented by the 1s). Our grouping variable is ID. The first 1 represents that we are evaluating the model at the overall mean of Rate. The (1|ID) means we want a random intercept at each level of ID (i.e., we want a random intercept for each participant)
+
+summary(Data_Empty)
+##Few things to consider here
+#1. The estimate value of XX.XX indicates the overall mean of Rate across all IDs
+#2. This is the p-value associated with the t-test for the fixed effect. It tests the null hypothesis that the intercept is zero. A very small p-value (much less than 0.05) indicates that the intercept is significantly different from zero.
+
+#####Intraclass Correlation Coefficient
+
+performance::icc(Data_Empty)
+ #Interpret as: % of variance is due to differences between groups
+#In mixed-effects models, a low ICC  still indicates that there is some clustering effect or group-level variance that should be accounted for in the model. Even a small ICC can justify using a mixed-effects model over a simple regression model if the group-level effect is significant.
+#ideally, in psych studies you want > 5% ICC
+
+
+```
+Warrants a  linear mixed model: yes, because non-independence of datapoints (i.e., repeated measures)
+
+Presumed maximal model:
+  
+1. Rate ~ Bin * Phase * Group + (Bin * Phase | ID) 
+
+^^ this is based on previous research (i.e., theory). We know based on previous research that we would want to evaluate the predicting effects of Bin, Phase, and Group on the DV. What we vary, in this case, is the random effects. 
+
+In lme4 or glmmTMB, the syntax for a two-level model is lmer(DV ~ 1 + IV1 + IV2 + ... + IVp + (random_effect1 + random_effect2 + ... + random_effect3 | grouping_variable), data = dataset).
+Notice that the parameters are now conditional on Bin. The intercept is no longer interpreted as the intercept across all participants; it’s the intercept across all participants conditional on Bin being equal to 0.
+
+######
+the "family" objects helps us identify the distribution we should be following. In our research, that will almost always be Poisson. We then transform the expectation of the outcome. That is, in GLMEMs, we are fitting a different model entirely, one that posits a fundamentally different relationship between the predictors and the expected outcomes. The log link exponentiates the linear predictors. 
+```{r reStructure, eval=TRUE}
+
+#Now we are including an Observation-level REso the analysis does not do any weird clustering assumptions. 
+#Obs-level REs: Each data point receives a unique level of a random effect that models the extra-Poisson variation present in the data, are commonly employed to cope with overdispersion in count data
+#Also helps as a way to address any overdispersion issues often associated with Poisson distributions. 
+Data$obs <- 1:nrow(Data)  
+
+
+# We are creating models with different RE structures.
+#The accuracy of these models relies on our ability to specify the structure of the random effects correctly
+
+model1 = glmmTMB(Rate ~ Bin * Phase * Group + (1 | ID),
+              family  = poisson,
+              data    = Data)
+
+
+model2 = glmmTMB(Rate ~ Bin * Phase * Group + (1 | ID) + (1 | obs),
+               family  = poisson,
+              data    = Data)
+
+```
+If you get a "boundary (singular) fit: see help('isSingular')" warning, it means your model is singular. Singularity occurs when an element of your variance-covariance matrix is estimated as essentially zero as a result of extreme multicollinearity or because the parameter is actually essentially zero. We can combat this by changing the random intercepts. 
+
+#####
+We are simply creating models with random-effects structures.
+in this case, each models includes the dependent variable (Rate), explanatory
+fixed effects (FEs; Bin, Phase, Group), and random effects (e.g., 1|ID)
+The "*" indicates we want to account for FEs of Bin, Phase, Group, and all possible interactions among them (i.e., Bin x Phase, Bin x Group, Group x Phase, and Bin x Group x Phase)
+
+Including the Bin x Phase interaction allows us to examine whether there were different trends in responding across bins within each phase.
+
+We include a Bin x Group interaction to examine whether changes in responding across bins differs as a function of Group – whether response rates were higher overall in one group versus another, etc. etc.
+
+The addition of a Group x Phase interaction allows us to examine between-group differences in sensitivity to reinforcement and extinction contingencies in Phases 1 and 2.
+
+Finally, including the three-way interaction between Bin, Phase, and Group allows us to simultaneously test (1) differences in overall responding between phases, (2) differences in overall responding between groups, and (3) whether changes in responding within each phase were dependent on Group – whether responding was more sensitive to a contingency in one group versus another. 
+
+The random intercept of "ID" (i.e., participant) allows overall levels of responding to vary across individual participants
+
+**Avenues to adjust RE structures if necessary:**
+The random slopes (e.g., Bin, Bin + Phase, Bin * Phase) allows for participant-level differences in changes in responding across the time bins (i.e., Bin|ID), and for participant-level differences in changes in responding across experimental conditions (e.g., Bin + Phase|ID, Bin * Phase|ID)
+
+
+Model Diagnostics 
+```{r Asssumptions Check}
+#run both models through this code and check if there is overdispersion.
+
+#1. Overdispersion:tells us that the variance of the response is greater than what the model assumes. 
+#In other words, there is more variability that the model expects. 
+overdisp_fun <- function(model) {
+  rdf <- df.residual(model)
+  rp <- residuals(model, type = "pearson")
+  Pearson.chisq <- sum(rp^2)
+  prat <- Pearson.chisq / rdf
+  pval <- pchisq(Pearson.chisq, df = rdf, lower.tail = FALSE)
+  c(chisq = Pearson.chisq, ratio = prat, rdf = rdf, p = pval)
+}
+
+#if the p-value is significant, there is overdispersion.
+overdispersionCheck <- overdisp_fun(model2)
+print(overdispersionCheck)
+# If any alarms come off (i.e., overdispersion) in this first approach, 
+```
+After you have checked there is no overdispersion, you can compare the models based on AIC.
+``` {r model comparisons AIC}
+#Compare models. Models with the lowest AIC value suggest that is the best model based on parsimony and goodness of fit
+
+MuMIn::AICc(model1, model2)
+  
+#The model that has the lowest AIC is going to be used moving forward
+```
+
+```{r Fixed Effects Significant}
+#We evaluate the significance of our fixed effects using Wald tests with the best-fitting model. The test evaluates whether the fixed-effect parameters are significantly different from zero (or some other specified value). Moreover, the Wald test statistic follows a chi-squared distribution with degrees of freedom equal to the number of parameters being tested.
+
+# 1. Rename the model
+bestmodel <- modelx #***Adjust
+
+#2. evaluate fixed effects 
+car::Anova(bestmodel)
+```
+
+
+```{r Model Summary}
+summary(bestmodel)
+```
+
+#### Outcomes (Overall)
+
+
+We now begin to explore how the model predicts response rate by plotting
+Further explore the model while superimposed with the group and individual data.
+
+###### Notes #####
+1. important to back-transform to get into the order you view the data in 
+2.  bias adjustment is important here, see: https://cran.r-project.org/web/packages/emmeans/vignettes/transformations.html#bias-adj
+
+# Very important!
+When you fit these models (GLMs), the predictions are IN THAT SCALE. Your prior estimates were actually not that bad, BUT it looked bad because you saw them as log scaled. That is, the negative numbers were just those near zero.
+When using these models, be sure to back transform (see type below)
+
+Note, don't try to average individual estimates. Its not really what the model says
+To get a group level estimate, hack the RE part to fail at 0. By doing this, you see the effects of JUST THE FE's and no RE's, since they zero-out.
+```{r Model Predictions}
+
+#To get a group level estimate, hack the RE part to fail at 0. By doing this, we see the effects of JUST THE FE's and no RE's, since they zero-out.
+Data$predg <- predict(model, type = "response", re.form = NA)
+
+
+# The individual-level fits, as normal, are retained below
+Data$predi <- predict(model, type = "response")
+
+# Exploded out view
+ggplot(Data, aes(
+  x = Bin,
+  y = predi,
+  color = Group,
+  group = ID
+)) +
+  ggtitle("Cross-Group Fixed Effects and Individual Variance") +
+  geom_line(
+    mapping = aes(
+      x = Bin,
+      y = predg,
+      group = Group
+    ),
+  linewidth = 1.5,
+    color = "black"
+  ) +
+  xlab("Bin") +
+  ylab("Responses") +
+  geom_line(alpha = 0.25) +
+  geom_vline(xintercept = 9.5) +
+  geom_vline(xintercept = 18.5) +
+  theme_bw() +
+  facet_wrap(~Group, nrow = 4) +
+  theme(legend.position = "bottom")
+
+# Exploded out view
+ggplot(Data, aes(
+  x = Bin,
+  y = predi,
+  color = Group,
+  group = ID
+)) +
+  ggtitle("Collapsed Fixed Effects and Individual Variance") +
+  geom_line(
+    mapping = aes(
+      x = Bin,
+      y = predg,
+      color = Group,
+      group = Group
+    ),
+    linewidth = 1
+  ) +
+  xlab("Bin") +
+  ylab("Responses") +
+  geom_line(alpha = 0.2) +
+  geom_vline(xintercept = 9.5) +
+  geom_vline(xintercept = 18.5) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+Data %>%
+  group_by(Group, Phase, Bin) %>%
+  dplyr::summarize(predMean = mean(predg),
+                   se   = sd(predi)/sqrt(n())) %>%
+  ggplot(aes(x = Bin, y = predMean, color=Group)) +
+  geom_line() +
+  geom_errorbar(aes(ymin = predMean - se, ymax = predMean + se))+
+  geom_vline(xintercept = 9.25)+geom_vline(xintercept = 18.25)+ #***Adjust
+  theme_bw()
+```
+
+
